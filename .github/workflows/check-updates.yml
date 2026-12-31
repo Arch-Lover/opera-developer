@@ -5,6 +5,7 @@ on:
   schedule:
     - cron: '0 6 * * thu' 
 permissions:
+  actions: write
   contents: write
   pull-requests: write
 
@@ -109,7 +110,7 @@ jobs:
           ' PKGBUILD > PKGBUILD.updated
           mv PKGBUILD.updated PKGBUILD
 
-      - name: Create or update the approval pull request
+      - name: Create or update the package update pull request
         if: steps.versions.outputs.updates_available == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -120,22 +121,83 @@ jobs:
           set -euo pipefail
           branch="automation/upstream-${OPERA_LATEST}-${FFMPEG_LATEST}"
           existing_pr="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number')"
-          if [[ -n "$existing_pr" ]]; then
-            echo "Approval pull request #$existing_pr is already open."
-            exit 0
-          fi
 
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          # A previous run may already have created this automation branch.
-          # Fetching first lets --force-with-lease safely replace only that
-          # bot-owned branch with the regenerated package recipe.
-          git fetch origin "$branch" || true
+          # Refresh the lease when an earlier run created this branch.
+          git fetch origin "+$branch:refs/remotes/origin/$branch" || true
           git checkout -B "$branch"
           git add PKGBUILD
           git commit -m "Update Opera Developer to $OPERA_LATEST"
-          git push --force-with-lease origin "$branch"
+          if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+            git push --force-with-lease origin "$branch"
+          else
+            git push origin "$branch"
+          fi
 
-          title="Update Opera Developer to $OPERA_LATEST"
-          gh pr create --base main --head "$branch" --title "$title" --body \
-            "Automated upstream update. Source checksums were regenerated. Review FFmpeg compatibility before approving and merging."
+          if [[ -n "$existing_pr" ]]; then
+            echo "Updated package update pull request #$existing_pr."
+          else
+            title="Update Opera Developer to $OPERA_LATEST"
+            gh pr create --base main --head "$branch" --title "$title" --body \
+              "Automated upstream update. Source checksums were regenerated and the package will be built before automatic merge."
+          fi
+
+      - name: Run the package build before merging
+        id: package_build
+        if: steps.versions.outputs.updates_available == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPERA_LATEST: ${{ steps.versions.outputs.opera_latest }}
+          FFMPEG_LATEST: ${{ steps.versions.outputs.ffmpeg_latest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch="automation/upstream-${OPERA_LATEST}-${FFMPEG_LATEST}"
+          head_sha="$(git rev-parse HEAD)"
+          gh workflow run aur-build.yml --ref "$branch" -f publish=false
+
+          run_id=''
+          for attempt in $(seq 1 30); do
+            run_id="$(gh run list \
+              --workflow aur-build.yml \
+              --branch "$branch" \
+              --event workflow_dispatch \
+              --limit 20 \
+              --json databaseId,headSha \
+              --jq "[.[] | select(.headSha == \"$head_sha\")][0].databaseId // empty")"
+            [[ -n "$run_id" ]] && break
+            sleep 5
+          done
+          if [[ -z "$run_id" ]]; then
+            echo "Could not find the package build run for commit $head_sha." >&2
+            exit 1
+          fi
+
+          gh run watch "$run_id" --exit-status
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Merge validated package update
+        if: steps.versions.outputs.updates_available == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPERA_LATEST: ${{ steps.versions.outputs.opera_latest }}
+          FFMPEG_LATEST: ${{ steps.versions.outputs.ffmpeg_latest }}
+          VALIDATED_SHA: ${{ steps.package_build.outputs.head_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch="automation/upstream-${OPERA_LATEST}-${FFMPEG_LATEST}"
+          pr_number="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number')"
+          if [[ -z "$pr_number" ]]; then
+            echo "No open update pull request found for $branch." >&2
+            exit 1
+          fi
+
+          pr_head_sha="$(gh pr view "$pr_number" --json headRefOid --jq '.headRefOid')"
+          if [[ "$pr_head_sha" != "$VALIDATED_SHA" ]]; then
+            echo "The update pull request changed after its package build; refusing to merge." >&2
+            exit 1
+          fi
+
+          gh pr merge "$pr_number" --delete-branch
